@@ -1,0 +1,138 @@
+
+
+services:
+  # Spark Cluster
+  spark-master:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: logistics-hotzone-spark:3.5.3
+    container_name: spark-master
+    ports:
+      - "8080:8080"
+      - "7077:7077"
+    environment:
+      - SPARK_MODE=master
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+    volumes:
+      - .:/opt/bitnami/spark/work-dir
+
+  spark-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: logistics-hotzone-spark:3.5.3
+    container_name: spark-worker
+    depends_on:
+      - spark-master
+    environment:
+      - SPARK_MODE=worker
+      - SPARK_MASTER_URL=spark://spark-master:7077
+      - SPARK_WORKER_CORES=2
+      - SPARK_WORKER_MEMORY=2G
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+    volumes:
+      - .:/opt/bitnami/spark/work-dir
+
+  # MinIO (S3 Compatible Storage)
+  minio:
+    image: minio/minio
+    container_name: logistics-minio
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      - MINIO_ROOT_USER=minIOadmin
+      - MINIO_ROOT_PASSWORD=random@Passs123
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+
+  minio-setup:
+    image: minio/mc
+    container_name: logistics-minio-setup
+    depends_on:
+      - minio
+    volumes:
+      - ./data:/data
+    entrypoint: >
+      /bin/sh -c "
+      until (/usr/bin/mc alias set local http://minio:9000 minIOadmin random@Passs123) do echo '...waiting for minio...'; sleep 1; done;
+      /usr/bin/mc mb --ignore-existing local/logistics-raw;
+      /usr/bin/mc mb --ignore-existing local/logistics-silver;
+      /usr/bin/mc mb --ignore-existing local/logistics-gold;
+      /usr/bin/mc cp /data/raw_gps/*.parquet local/logistics-raw/;
+      /usr/bin/mc cp /data/reference/*.geojson local/logistics-raw/reference/;
+      echo 'MinIO setup complete!';
+      "
+
+  # Airflow Services
+  postgres:
+    image: postgres:13
+    container_name: airflow-postgres
+    environment:
+      - POSTGRES_USER=airflow
+      - POSTGRES_PASSWORD=airflow
+      - POSTGRES_DB=airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  airflow-init:
+    image: apache/airflow:2.8.0
+    container_name: airflow-init
+    depends_on:
+      - postgres
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres/airflow
+      - AIRFLOW__CORE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres/airflow
+    command: version
+    entrypoint: >
+      /bin/bash -c "
+      airflow db init &&
+      airflow users create --username airflowAdmin --password AdminPassword --firstname Pranav --lastname Kapale --role Admin --email adminemail@example.com
+      "
+
+  airflow-webserver:
+    image: apache/airflow:2.8.0
+    container_name: airflow-webserver
+    restart: always
+    depends_on:
+      - postgres
+      - airflow-init
+    command: webserver
+    ports:
+      - "8081:8080" # Mapped to 8081 to avoid conflict with Spark Master UI
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres/airflow
+      - AIRFLOW__CORE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres/airflow
+      - AIRFLOW__CORE__LOAD_EXAMPLES=False
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./logs:/opt/airflow/logs
+      - ./plugins:/opt/airflow/plugins
+      - /var/run/docker.sock:/var/run/docker.sock # For DockerOperator
+
+  airflow-scheduler:
+    image: apache/airflow:2.8.0
+    container_name: airflow-scheduler
+    restart: always
+    depends_on:
+      - postgres
+      - airflow-init
+    command: scheduler
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres/airflow
+      - AIRFLOW__CORE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres/airflow
+      - AIRFLOW__CORE__LOAD_EXAMPLES=False
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./logs:/opt/airflow/logs
+      - ./plugins:/opt/airflow/plugins
+      - /var/run/docker.sock:/var/run/docker.sock # For DockerOperator
+
+volumes:
+  minio_data:
+  postgres_data:
